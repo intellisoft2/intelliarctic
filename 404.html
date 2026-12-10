@@ -217,12 +217,11 @@ input[type=range]{width:100%;accent-color:var(--ice)}
 <body>
 <div id="app"><div style="padding:40px;text-align:center;color:#7f95aa;font-family:sans-serif">Loading Intellisoft Arctic…</div></div>
 <noscript>Intellisoft Arctic needs JavaScript.</noscript>
-<script>/* Intellisoft Arctic™ console — single-file SPA. Works served by Apps Script (google.script.run)
-   or from GitHub Pages (fetch → Apps Script web app). */
+<script>/* Intellisoft Arctic™ console — single-file SPA (served at arctic.intellisoft-tech.com). */
 (function () {
 'use strict';
 var API_URL = "https://script.google.com/macros/s/AKfycbxRtyCLvDVqFVdnoo2CYE4hsvWLP4o2ikBSxPK5a4kictIIP38nMIFuiJ87ETBbZTY2eg/exec";
-var VERSION = '1.0.1';
+var VERSION = '1.0.2';
 var S = { token: null, session: null, boot: null, view: 'overview' };
 
 /* ---------------- storage & transport ---------------- */
@@ -287,6 +286,15 @@ document.addEventListener('keydown', function (e) { if (e.key === 'Escape') clos
 
 function busy(btn, on) { if (!btn) return; if (on) { btn.dataset.t = btn.innerHTML; btn.disabled = true; btn.innerHTML = '<span class="spin"></span>'; } else { btn.disabled = false; if (btn.dataset.t) btn.innerHTML = btn.dataset.t; } }
 function act(btn, promise, okMsg) { busy(btn, true); return promise.then(function (r) { busy(btn, false); if (okMsg) toast(okMsg); return r; }, function (e) { busy(btn, false); fail(e); throw e; }); }
+
+/* The real service address is never displayed; people copy it with a button. */
+var ENDPOINT_LABEL = 'ARCTIC_ENDPOINT';
+function endpointUrl() { return API_URL || (S.boot && S.boot.apiUrl) || ''; }
+function copyEndpointBtn() { return endpointUrl() && !isGuest() ? '<button class="btn sm" data-copy-endpoint>Copy endpoint URL</button>' : ''; }
+document.addEventListener('click', function (e) {
+  var b = e.target.closest && e.target.closest('[data-copy-endpoint]'); if (!b) return;
+  try { navigator.clipboard.writeText(endpointUrl()); toast('Endpoint URL copied'); } catch (x) { toast('Copy is blocked in this browser', true); }
+});
 
 /* ---------------- charts ---------------- */
 function hbars(list, fmt, max) {
@@ -612,9 +620,9 @@ VIEWS.apps = { title: 'Gateway & Apps', render: function (el) {
 } };
 function confirmBox(msg) { return window.confirm(msg); }
 function showKey(key) {
-  var url = S.boot.apiUrl || 'https://script.google.com/macros/s/…/exec';
-  modal('Your Arctic application key', '<p>Copy this key now. Arctic stores only a hash, so it cannot show the key again.</p><div class="keybox" id="kb">' + esc(key) + '</div><div class="row" style="margin:10px 0 14px"><button class="btn sm" id="cp">Copy key</button></div>' +
-    '<label class="lbl">Try it</label><pre class="code">curl -L -X POST \'' + esc(url) + '\' \\\n  -H \'Content-Type: text/plain\' \\\n  -d \'{"apiKey":"' + esc(key) + '","prompt":"What needs executive approval?","workload":"document"}\'</pre>', '<button class="btn primary" data-close>Done</button>');
+  var url = ENDPOINT_LABEL;
+  modal('Your Arctic application key', '<p>Copy this key now. Arctic stores only a hash, so it cannot show the key again.</p><div class="keybox" id="kb">' + esc(key) + '</div><div class="row" style="margin:10px 0 14px"><button class="btn sm" id="cp">Copy key</button>' + copyEndpointBtn() + '</div>' +
+    '<label class="lbl">Try it (replace ' + ENDPOINT_LABEL + ' with your endpoint URL)</label><pre class="code">curl -L -X POST \'' + esc(url) + '\' \\\n  -H \'Content-Type: text/plain\' \\\n  -d \'{"apiKey":"' + esc(key) + '","prompt":"What needs executive approval?","workload":"document"}\'</pre>', '<button class="btn primary" data-close>Done</button>');
   $('#cp').onclick = function () { try { navigator.clipboard.writeText(key); toast('Key copied'); } catch (e) { toast('Select the key and copy it', true); } };
 }
 function appForm(a) {
@@ -949,10 +957,10 @@ VIEWS.adoption = { title: '30/60/90 & KPIs', render: function (el) {
 
 /* ---- Developers ---- */
 VIEWS.developers = { title: 'Developer API', render: function (el) {
-  var url = S.boot.apiUrl || 'https://script.google.com/macros/s/DEPLOYMENT_ID/exec';
+  var url = ENDPOINT_LABEL;
   var body = '{\n  "apiKey": "arc_…",\n  "messages": [{"role": "user", "content": "Which contract terms need executive approval?"}],\n  "workload": "document",          // document | reasoning | classification | knowledge | code | summarization\n  "classification": "confidential", // optional; Arctic raises it if content requires\n  "risk": "read",                   // read | low | high (high is held for approval)\n  "rag": true,                      // identity-aware retrieval with citations\n  "max_tokens": 800\n}';
   el.innerHTML = head('Developer API', 'Call Arctic instead of a model provider', 'One endpoint for every model. Applications send an Arctic application key; Arctic applies identity, classification, policy, retrieval, routing, validation and audit, and returns the governed result.', '<a class="btn primary" href="#/apps">Get an application key</a>') +
-    '<div class="split"><div><div class="card"><h3>Endpoint</h3><pre class="code">POST ' + esc(url) + '\nContent-Type: text/plain   (avoids a CORS preflight; body is JSON)</pre><p class="small">Apps Script web apps answer with a redirect; follow it (curl -L, fetch default). Keys go in the body or as <span class="mono">?key=</span> because Apps Script cannot read request headers.</p></div>' +
+    '<div class="split"><div><div class="card"><div class="row between"><h3>Endpoint</h3>' + copyEndpointBtn() + '</div><pre class="code">POST ' + ENDPOINT_LABEL + '\nContent-Type: text/plain   (avoids a CORS preflight; body is JSON)</pre><p class="small">' + (isGuest() ? 'Your organization\'s endpoint URL is available to signed-in members.' : 'Use <b>Copy endpoint URL</b> and put it in your application\'s configuration as ' + ENDPOINT_LABEL + '.') + ' Follow redirects (curl -L, fetch default). Send the application key in the body as <span class="mono">apiKey</span>.</p></div>' +
     '<div class="card" style="margin-top:12px"><h3>Request body</h3><pre class="code">' + esc(body) + '</pre></div>' +
     '<div class="card" style="margin-top:12px"><h3>Response</h3><pre class="code">' + esc('{\n  "ok": true,\n  "data": {\n    "id": "ARC-7F3A2C-4471",\n    "object": "arctic.response",\n    "status": "completed",          // completed | held | blocked | failed\n    "decision": "ALLOW",            // ALLOW | REDACT | REROUTE | REQUIRE_APPROVAL | ESCALATE | DENY\n    "classification": "confidential",\n    "model": {"name": "Claude Sonnet 5.5", "provider": "anthropic", "deployment": "cloud"},\n    "output": "…answer with [1] citations…",\n    "citations": [{"n": 1, "title": "Master Services Agreement", "source": "Legal Contracts"}],\n    "usage": {"input_tokens": 1320, "output_tokens": 410, "cost_usd": 0.0101, "latency_ms": 1380, "cached": false},\n    "policy": {"set": "ARCTIC-ENTERPRISE", "hits": [], "approval_id": null}\n  }\n}') + '</pre></div></div>' +
     '<div><div class="card"><h3>curl</h3><pre class="code">curl -L -X POST \'' + esc(url) + '\' \\\n  -H \'Content-Type: text/plain\' \\\n  -d \'{"apiKey":"arc_…","prompt":"Summarize the termination clause","workload":"document"}\'</pre>' +
@@ -982,7 +990,7 @@ VIEWS.settings = { title: 'Settings', render: function (el) {
       '<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Name</th><th>Email</th><th>Role</th><th>Department</th><th>Last sign-in</th><th>Status</th><th></th></tr></thead><tbody>' + users.map(function (u) { return '<tr><td>' + esc(u.name) + '</td><td>' + esc(u.email) + '</td><td>' + esc((S.boot.roles.filter(function (r) { return r.id === u.role; })[0] || {}).label || u.role) + '</td><td>' + esc(u.department) + '</td><td>' + when(u.lastLogin) + '</td><td>' + chip(u.status) + '</td><td>' + (can('manageUsers') && !isGuest() ? '<button class="btn sm" data-u="' + u.id + '">Edit</button>' : '') + '</td></tr>'; }).join('') + '</tbody></table></div>' +
       '<p class="tiny" style="margin-top:8px">Roles: Org Admin (everything) · AI Engineer (apps, models, knowledge, agents) · Security / Risk (policies, approvals, audit) · Finance / FinOps (budgets, spend) · Member (run requests and agents).</p></div>' +
       '<div class="card"><h3>Your account</h3><p class="small">' + esc(S.session.user.email) + ' · ' + esc(S.session.roleLabel) + '</p>' + (isGuest() ? '<p class="small">The demo account has no password.</p>' : '<div class="field"><label class="lbl" for="pc">Current password</label><input type="password" id="pc" autocomplete="current-password"></div><div class="field"><label class="lbl" for="pn">New password</label><input type="password" id="pn" autocomplete="new-password"></div><button class="btn" id="pSave">Change password</button>') +
-      '<h4 style="margin-top:16px">Service</h4><div class="kv"><span>Version</span><b>' + esc(S.session.version) + '</b><span>API URL</span><b class="mono tiny">' + esc(d.apiUrl || '—') + '</b><span>Organization ID</span><b class="mono tiny">' + esc(d.org.id) + '</b></div></div></div>';
+      '<h4 style="margin-top:16px">Service</h4><div class="kv"><span>Version</span><b>' + esc(S.session.version) + '</b><span>Status</span><b>' + chip('connected', 'ok') + '</b><span>Organization ID</span><b class="mono tiny">' + esc(d.org.id) + '</b></div></div></div>';
     if ($('#oSave')) $('#oSave').onclick = function (ev) { act(ev.target, call('org.saveSettings', { name: val('oN'), industry: val('oI'), settings: { aiMode: val('oM'), cacheTtl: +val('oT'), retentionDays: +val('oR'), piiScan: $('#oP').checked, requireCitations: $('#oC').checked, separationOfDuties: $('#oS').checked } }), 'Settings saved').then(function () { loadShell().then(function () { go('settings'); }); }).catch(function () {}); };
     $$('[data-ps]', el).forEach(function (b) { b.onclick = function () { var k = b.dataset.ps, p = { provider: k }; $$('[data-pv="' + k + '"]', el).forEach(function (i) { p[i.dataset.f] = i.value; }); act(b, call('providers.save', p), 'Credentials saved').then(function () { go('settings'); }).catch(function () {}); }; });
     $$('[data-pc]', el).forEach(function (b) { b.onclick = function () { if (!confirmBox('Remove these credentials?')) return; act(b, call('providers.save', { provider: b.dataset.pc, clear: true }), 'Removed').then(function () { go('settings'); }).catch(function () {}); }; });

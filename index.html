@@ -221,7 +221,8 @@ input[type=range]{width:100%;accent-color:var(--ice)}
 (function () {
 'use strict';
 var API_URL = "https://script.google.com/macros/s/AKfycbxRtyCLvDVqFVdnoo2CYE4hsvWLP4o2ikBSxPK5a4kictIIP38nMIFuiJ87ETBbZTY2eg/exec";
-var VERSION = '1.0.3';
+var PUBLIC_API = "";
+var VERSION = '1.1.0';
 var S = { token: null, session: null, boot: null, view: 'overview' };
 
 /* ---------------- storage & transport ---------------- */
@@ -236,6 +237,7 @@ function call(action, payload) {
       if (r.ok) return resolve(r.data);
       var e = new Error(r.error || 'Request failed'); e.code = r.code;
       if (r.code === 'auth' && S.token && action !== 'auth.logout') { signOutLocal(); toast('Your session ended. Please sign in again.', true); }
+      if (r.code === 'mfa_required' && S.session) { S.session.mustEnrollMfa = true; renderMfaGate(); }
       reject(e);
     };
     if (useGas) {
@@ -288,9 +290,10 @@ function busy(btn, on) { if (!btn) return; if (on) { btn.dataset.t = btn.innerHT
 function act(btn, promise, okMsg) { busy(btn, true); return promise.then(function (r) { busy(btn, false); if (okMsg) toast(okMsg); return r; }, function (e) { busy(btn, false); fail(e); throw e; }); }
 
 /* The real service address is never displayed; people copy it with a button. */
+function publicApi() { return PUBLIC_API || (S.boot && S.boot.publicApi) || ''; }
 var ENDPOINT_LABEL = 'ARCTIC_ENDPOINT';
-function endpointUrl() { return API_URL || (S.boot && S.boot.apiUrl) || ''; }
-function copyEndpointBtn() { return endpointUrl() && !isGuest() ? '<button class="btn sm" data-copy-endpoint>Copy endpoint URL</button>' : ''; }
+function endpointUrl() { return publicApi() ? publicApi() + '/v1/arctic/chat' : (API_URL || (S.boot && S.boot.apiUrl) || ''); }
+function copyEndpointBtn() { return endpointUrl() && !isGuest() && !publicApi() ? '<button class="btn sm" data-copy-endpoint>Copy endpoint URL</button>' : ''; }
 document.addEventListener('click', function (e) {
   var b = e.target.closest && e.target.closest('[data-copy-endpoint]'); if (!b) return;
   try { navigator.clipboard.writeText(endpointUrl()); toast('Endpoint URL copied'); } catch (x) { toast('Copy is blocked in this browser', true); }
@@ -321,6 +324,8 @@ function columns(series, key, fmt, h) {
 function signOutLocal() { S.token = null; S.session = null; S.boot = null; store('arctic_token', null); renderLanding(); }
 
 function start() {
+  call('system.info').then(function (i) { S.googleClientId = i.googleClientId || ''; if (S.googleClientId && $('#gBtn') && !$('#gBtn').childElementCount) googleButton($('#gBtn')); }).catch(function () {});
+  if (microsoftReturn()) return;
   S.token = store('arctic_token');
   if (S.token) {
     $('#app').innerHTML = '<div class="loading"><span class="spin"></span> Loading Intellisoft Arctic…</div>';
@@ -337,6 +342,7 @@ function signedIn(sess) {
 function loadShell() {
   return call('app.bootstrap').then(function (b) {
     S.boot = b; S.session = b.session; S.session.token = S.token;
+    if (S.session.mustEnrollMfa) return renderMfaGate();
     renderShell();
     var h = (location.hash || '').replace('#/', '');
     go(VIEWS[h] ? h : 'overview');
@@ -366,27 +372,94 @@ function renderLanding() {
   $('#lgGuest').onclick = function (e) { act(e.target, call('auth.guest')).then(signedIn).catch(function () {}); };
 }
 
-function authForm(mode) {
+function authForm(mode, ctx) {
   var c = $('#authCard'); if (!c) return;
-  var tabs = '<div class="tabs" role="tablist">' + [['signin', 'Sign in'], ['signup', 'Create organization'], ['reset', 'Reset password']].map(function (t) { return '<button class="tab' + (t[0] === mode ? ' on' : '') + '" data-m="' + t[0] + '">' + t[1] + '</button>'; }).join('') + '</div>';
-  var body = '';
-  if (mode === 'signin') body = '<div class="field"><label class="lbl" for="aEmail">Work email</label><input type="email" id="aEmail" autocomplete="email"></div><div class="field"><label class="lbl" for="aPw">Password</label><input type="password" id="aPw" autocomplete="current-password"></div><button class="btn primary" id="aGo" style="width:100%">Sign in</button><div class="row" style="margin-top:10px"><button class="btn ghost sm" id="aGuest">Explore the demo workspace (read-only)</button></div>';
-  if (mode === 'signup') body = '<div class="grid g2"><div class="field"><label class="lbl" for="aName">Your name</label><input type="text" id="aName"></div><div class="field"><label class="lbl" for="aOrg">Organization</label><input type="text" id="aOrg"></div></div><div class="field"><label class="lbl" for="aInd">Industry</label><select id="aInd">' + opt(['Government', 'Financial Services', 'Healthcare', 'Insurance', 'Life Sciences', 'Energy & Utilities', 'Commercial Enterprise'], 'Commercial Enterprise') + '</select></div><div class="field"><label class="lbl" for="aEmail">Work email</label><input type="email" id="aEmail"></div><div class="field"><label class="lbl" for="aPw">Password (8+ characters)</label><input type="password" id="aPw" autocomplete="new-password"></div><button class="btn primary" id="aGo" style="width:100%">Create organization</button><p class="tiny" style="margin-top:8px">You become the org admin. Arctic seeds a baseline Zero Trust policy set and tool registry; models run in simulated mode until you add provider keys.</p>';
+  ctx = ctx || {};
+  var tabs = '<div class="tabs" role="tablist">' + [['signin', 'Sign in'], ['signup', 'Create organization'], ['reset', 'Reset password']].map(function (t) { return '<button class="tab' + (t[0] === mode || (t[0] === 'signin' && /mfa|sso/.test(mode)) || (t[0] === 'signup' && mode === 'verify') ? ' on' : '') + '" data-m="' + t[0] + '">' + t[1] + '</button>'; }).join('') + '</div>';
+  var body = '', title = { signin: 'Sign in to Arctic', signup: 'Create your organization', reset: 'Reset your password', verify: 'Check your email', mfa: 'Two-step verification', sso: 'Single sign-on' }[mode];
+  if (mode === 'signin') body = '<div class="field"><label class="lbl" for="aEmail">Work email</label><input type="email" id="aEmail" autocomplete="email" value="' + esc(ctx.email || '') + '"></div><div class="field"><label class="lbl" for="aPw">Password</label><input type="password" id="aPw" autocomplete="current-password"></div><button class="btn primary" id="aGo" style="width:100%">Sign in</button>' +
+    '<div class="row" style="margin-top:10px"><button class="btn sm" id="aSso">Sign in with SSO</button><div id="gBtn"></div></div><div class="row" style="margin-top:8px"><button class="btn ghost sm" id="aGuest">Explore the demo workspace (read-only)</button></div>';
+  if (mode === 'sso') body = '<p class="small">Enter your work email and Arctic finds your organization\'s sign-in.</p><div class="field"><label class="lbl" for="aEmail">Work email</label><input type="email" id="aEmail" autocomplete="email" value="' + esc(ctx.email || '') + '"></div><button class="btn primary" id="aGo" style="width:100%">Continue</button><div id="ssoOpts" style="margin-top:12px"></div>';
+  if (mode === 'mfa') body = '<p class="small">Enter the 6-digit code from your authenticator app, or one of your recovery codes.</p><div class="field"><label class="lbl" for="aC">Code</label><input type="text" id="aC" inputmode="numeric" autocomplete="one-time-code"></div><button class="btn primary" id="aGo" style="width:100%">Verify</button>';
+  if (mode === 'signup') body = '<div class="grid g2"><div class="field"><label class="lbl" for="aName">Your name</label><input type="text" id="aName"></div><div class="field"><label class="lbl" for="aOrg">Organization</label><input type="text" id="aOrg"></div></div><div class="field"><label class="lbl" for="aInd">Industry</label><select id="aInd">' + opt(['Government', 'Financial Services', 'Healthcare', 'Insurance', 'Life Sciences', 'Energy & Utilities', 'Commercial Enterprise'], 'Commercial Enterprise') + '</select></div><div class="field"><label class="lbl" for="aEmail">Work email</label><input type="email" id="aEmail"></div><div class="field"><label class="lbl" for="aPw">Password (8+ characters)</label><input type="password" id="aPw" autocomplete="new-password"></div><button class="btn primary" id="aGo" style="width:100%">Continue</button><p class="tiny" style="margin-top:8px">We email a code to confirm the address. You become the org admin; Arctic seeds a baseline Zero Trust policy set and tool registry, and models run in simulated mode until you add provider keys.</p>';
+  if (mode === 'verify') body = '<p class="small">We sent a 6-digit code to <b>' + esc(ctx.email) + '</b>. It expires in 30 minutes.</p><div class="field"><label class="lbl" for="aC">Code</label><input type="text" id="aC" inputmode="numeric" autocomplete="one-time-code"></div><button class="btn primary" id="aGo" style="width:100%">Create organization</button>';
   if (mode === 'reset') body = '<div class="field"><label class="lbl" for="aEmail">Email</label><input type="email" id="aEmail"></div><button class="btn" id="aCode">Email me a code</button><div class="grid g2" style="margin-top:12px"><div class="field"><label class="lbl" for="aC">6-digit code</label><input type="text" id="aC" inputmode="numeric"></div><div class="field"><label class="lbl" for="aPw">New password</label><input type="password" id="aPw" autocomplete="new-password"></div></div><button class="btn primary" id="aGo" style="width:100%">Set new password</button>';
-  c.innerHTML = '<h3>' + { signin: 'Sign in to Arctic', signup: 'Create your organization', reset: 'Reset your password' }[mode] + '</h3>' + tabs + body + '<div class="err" id="aErr"></div>';
+  c.innerHTML = '<h3>' + title + '</h3>' + tabs + body + '<div class="err" id="aErr"></div>';
   $$('.tab', c).forEach(function (b) { b.onclick = function () { authForm(b.dataset.m); }; });
-  var err = function (e) { $('#aErr').textContent = e.message; };
+  var err = function (e) { $('#aErr').className = 'err'; $('#aErr').textContent = e.message; };
   if ($('#aGuest')) $('#aGuest').onclick = function (e) { act(e.target, call('auth.guest')).then(signedIn).catch(function () {}); };
+  if ($('#aSso')) $('#aSso').onclick = function () { authForm('sso', { email: val('aEmail') }); };
+  if ($('#gBtn') && S.googleClientId) googleButton($('#gBtn'), null);
   if ($('#aCode')) $('#aCode').onclick = function (e) { busy(e.target, true); call('auth.requestReset', { email: val('aEmail') }).then(function (r) { busy(e.target, false); $('#aErr').className = 'okmsg'; $('#aErr').textContent = r.message; }, function (x) { busy(e.target, false); err(x); }); };
+  var afterLogin = function (r) { if (r && r.mfaRequired) authForm('mfa', { mfaToken: r.mfaToken }); else signedIn(r); };
   var go = function () {
-    var b = $('#aGo'); busy(b, true); $('#aErr').className = 'err'; $('#aErr').textContent = '';
-    var p = mode === 'signin' ? call('auth.login', { email: val('aEmail'), password: val('aPw') })
-      : mode === 'signup' ? call('auth.signup', { email: val('aEmail'), password: val('aPw'), orgName: val('aOrg'), name: val('aName'), industry: val('aInd') })
-      : call('auth.resetPassword', { email: val('aEmail'), code: val('aC'), password: val('aPw') });
-    p.then(function (r) { busy(b, false); if (mode === 'reset') { authForm('signin'); $('#aErr').className = 'okmsg'; $('#aErr').textContent = 'Password updated. Sign in with your new password.'; } else signedIn(r); }, function (x) { busy(b, false); err(x); });
+    var b = $('#aGo'); busy(b, true); $('#aErr').textContent = '';
+    var p;
+    if (mode === 'signin') p = call('auth.login', { email: val('aEmail'), password: val('aPw') });
+    else if (mode === 'mfa') p = call('auth.mfaVerify', { mfaToken: ctx.mfaToken, code: val('aC') });
+    else if (mode === 'signup') p = call('auth.signupStart', { email: val('aEmail'), password: val('aPw'), orgName: val('aOrg'), name: val('aName'), industry: val('aInd') });
+    else if (mode === 'verify') p = call('auth.signupVerify', { email: ctx.email, code: val('aC') });
+    else if (mode === 'sso') p = call('auth.ssoDiscover', { email: val('aEmail') });
+    else p = call('auth.resetPassword', { email: val('aEmail'), code: val('aC'), password: val('aPw') });
+    p.then(function (r) {
+      busy(b, false);
+      if (mode === 'reset') { authForm('signin'); $('#aErr').className = 'okmsg'; $('#aErr').textContent = 'Password updated. Sign in with your new password.'; }
+      else if (mode === 'signup') authForm('verify', { email: val('aEmail') });
+      else if (mode === 'sso') ssoOptions(r, val('aEmail'));
+      else afterLogin(r);
+    }, function (x) { busy(b, false); err(x); });
   };
   $('#aGo').onclick = go;
   $$('input', c).forEach(function (i) { i.addEventListener('keydown', function (e) { if (e.key === 'Enter') go(); }); });
+  var f = $('#aC') || $('#aEmail'); if (f && mode !== 'signin') f.focus();
+}
+
+function ssoOptions(r, email) {
+  var box = $('#ssoOpts');
+  if (!r.sso) { box.innerHTML = '<p class="small">Single sign-on is not set up for this email domain. Sign in with your password instead, or ask your administrator.</p>'; return; }
+  box.innerHTML = '<p class="small"><b style="color:var(--ink)">' + esc(r.orgName) + '</b> uses single sign-on.</p><div class="row">' + (r.microsoft ? '<button class="btn primary" id="msGo">Sign in with Microsoft</button>' : '') + '<div id="gBtn2"></div></div>';
+  if (r.google) googleButton($('#gBtn2'), r.orgId, r.googleClientId);
+  if (r.microsoft) $('#msGo').onclick = function () { microsoftRedirect(r.orgId, r.microsoft, email); };
+}
+
+function loadScript(src) {
+  return new Promise(function (res, rej) { var s = document.createElement('script'); s.src = src; s.async = true; s.onload = res; s.onerror = function () { rej(new Error('Could not load ' + src)); }; document.head.appendChild(s); });
+}
+function googleButton(el, orgId, clientId) {
+  clientId = clientId || S.googleClientId;
+  if (!el || !clientId) return;
+  loadScript('https://accounts.google.com/gsi/client').then(function () {
+    google.accounts.id.initialize({ client_id: clientId, ux_mode: 'popup', callback: function (resp) {
+      $('#aErr') && ($('#aErr').textContent = '');
+      call('auth.google', { credential: resp.credential, orgId: orgId || undefined }).then(signedIn, function (e) { var x = $('#aErr'); if (x) { x.className = 'err'; x.textContent = e.message; } else fail(e); });
+    } });
+    google.accounts.id.renderButton(el, { theme: 'filled_black', size: 'medium', text: 'signin_with', shape: 'rectangular' });
+  }).catch(function () {});
+}
+function b64url(buf) { return btoa(String.fromCharCode.apply(null, new Uint8Array(buf))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''); }
+function randStr(n) { var a = new Uint8Array(n); crypto.getRandomValues(a); return b64url(a); }
+function microsoftRedirect(orgId, ms, email) {
+  var verifier = randStr(48), state = randStr(16), nonce = randStr(16), redirect = location.origin + location.pathname;
+  crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier)).then(function (h) {
+    try { sessionStorage.setItem('arctic_ms', JSON.stringify({ verifier: verifier, state: state, nonce: nonce, orgId: orgId, redirect: redirect })); } catch (e) {}
+    location.href = 'https://login.microsoftonline.com/' + encodeURIComponent(ms.tenantId) + '/oauth2/v2.0/authorize?' + [
+      'client_id=' + encodeURIComponent(ms.clientId), 'response_type=code', 'response_mode=query', 'redirect_uri=' + encodeURIComponent(redirect),
+      'scope=' + encodeURIComponent('openid profile email'), 'state=' + state, 'nonce=' + nonce, 'code_challenge=' + b64url(h), 'code_challenge_method=S256',
+      email ? 'login_hint=' + encodeURIComponent(email) : ''].filter(String).join('&');
+  });
+}
+/** Returning from Microsoft: finish sign-in, then clean the address bar. */
+function microsoftReturn() {
+  var q = new URLSearchParams(location.search);
+  if (!q.get('code') && !q.get('error')) return false;
+  var st = null; try { st = JSON.parse(sessionStorage.getItem('arctic_ms') || 'null'); sessionStorage.removeItem('arctic_ms'); } catch (e) {}
+  history.replaceState(null, '', location.pathname + '#/overview');
+  renderLanding();
+  if (q.get('error')) { authForm('sso'); $('#aErr').textContent = 'Microsoft sign-in was cancelled or failed: ' + (q.get('error_description') || q.get('error')); return true; }
+  if (!st || st.state !== q.get('state')) { authForm('sso'); $('#aErr').textContent = 'Sign-in check failed. Please try again.'; return true; }
+  $('#authCard').innerHTML = '<div class="loading"><span class="spin"></span> Finishing Microsoft sign-in…</div>';
+  call('auth.microsoft', { orgId: st.orgId, code: q.get('code'), verifier: st.verifier, nonce: st.nonce, redirectUri: st.redirect }).then(signedIn, function (e) { authForm('sso'); $('#aErr').textContent = e.message; });
+  return true;
 }
 
 /* ---------------- Arctic Live widget (public + console playground) ---------------- */
@@ -463,6 +536,33 @@ function showResult(root, r) {
   sel('dec').innerHTML = '<span>Classification</span><b>' + chip(r.classification) + '</b><span>Policy outcome</span><b>' + chip(r.decision) + '</b><span>Policies</span><b>' + esc((r.policyHits || []).map(function (h) { return h.name; }).join('; ') || 'none') + '</b><span>Route reason</span><b>' + esc(r.routeReason || '—') + '</b>' + (r.grounded ? '<span>Grounded</span><b>' + r.grounded + '%</b>' : '');
   sel('aud').innerHTML = '<span>Request ID</span><b class="mono">' + esc(r.requestId) + '</b><span>Policy set</span><b class="mono">' + esc(r.policySet) + '</b><span>Status</span><b>' + chip(r.status) + '</b><span>Human gate</span><b>' + (r.approvalId ? 'Queued (' + esc(r.approvalId) + ')' : 'Policy dependent') + '</b>';
   sel('steps').innerHTML = (r.trace || []).map(function (s) { return '<div class="s"><b>' + esc(s.step) + '</b>' + chip(s.status) + '<span class="muted">' + esc(s.detail) + '</span><span class="dim mono tiny">' + s.ms + 'ms</span></div>'; }).join('');
+}
+
+/* ---------------- MFA enrollment ---------------- */
+function mfaEnroll(target, onDone) {
+  target.innerHTML = '<div class="loading"><span class="spin"></span></div>';
+  call('auth.mfaSetup').then(function (r) {
+    target.innerHTML = '<ol class="small muted" style="padding-left:18px"><li>Open an authenticator app (Google Authenticator, Microsoft Authenticator, 1Password, Authy).</li><li>Scan the code, or enter the key by hand.</li><li>Type the 6-digit code it shows.</li></ol>' +
+      '<div class="row" style="align-items:flex-start;gap:18px"><div id="qr" style="background:#fff;padding:10px;border-radius:8px;width:180px;height:180px"></div><div style="flex:1;min-width:220px"><label class="lbl">Setup key</label><div class="keybox" style="margin-bottom:12px">' + esc(r.secret) + '</div>' +
+      '<div class="field"><label class="lbl" for="mfC">6-digit code</label><input type="text" id="mfC" inputmode="numeric" autocomplete="one-time-code"></div><button class="btn primary" id="mfGo">Turn on two-step verification</button><div class="err" id="mfErr"></div></div></div>';
+    loadScript('https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js').then(function () { new QRCode($('#qr'), { text: r.uri, width: 160, height: 160, correctLevel: QRCode.CorrectLevel.M }); }).catch(function () { $('#qr').outerHTML = '<p class="tiny">QR code unavailable; enter the setup key instead.</p>'; });
+    var go = function () {
+      busy($('#mfGo'), true);
+      call('auth.mfaEnable', { code: val('mfC') }).then(function (x) {
+        target.innerHTML = '<div class="banner info">Two-step verification is on.</div><p>Save these recovery codes somewhere safe. Each one works once if you lose your phone. They will not be shown again.</p><div class="keybox" style="columns:2">' + x.recoveryCodes.map(esc).join('<br>') + '</div>' +
+          '<div class="row" style="margin-top:12px"><button class="btn" id="mfCopy">Copy codes</button><button class="btn primary" id="mfDone">Done</button></div>';
+        $('#mfCopy').onclick = function () { try { navigator.clipboard.writeText(x.recoveryCodes.join('\n')); toast('Codes copied'); } catch (e) {} };
+        $('#mfDone').onclick = function () { onDone && onDone(); };
+      }, function (e) { busy($('#mfGo'), false); $('#mfErr').textContent = e.message; });
+    };
+    $('#mfGo').onclick = go; $('#mfC').onkeydown = function (e) { if (e.key === 'Enter') go(); };
+  }, function (e) { target.innerHTML = '<div class="banner">' + esc(e.message) + '</div>'; });
+}
+function renderMfaGate() {
+  $('#app').innerHTML = '<div class="landing"><div class="topbar"><div class="in"><span class="brand"><span class="mark">❄</span>INTELLISOFT <span>ARCTIC™</span></span><button class="btn sm" id="gateOut">Sign out</button></div></div>' +
+    '<div class="wrap" style="max-width:720px;padding-top:40px"><div class="auth-card"><h2>Set up two-step verification</h2><p>' + esc(S.session.org.name) + ' requires a second step when you sign in with a password.</p><div id="gateBox"></div></div></div></div>';
+  $('#gateOut').onclick = function () { call('auth.logout').catch(function () {}); signOutLocal(); };
+  mfaEnroll($('#gateBox'), function () { loadShell(); });
 }
 
 /* ---------------- console shell ---------------- */
@@ -620,9 +720,11 @@ VIEWS.apps = { title: 'Gateway & Apps', render: function (el) {
 } };
 function confirmBox(msg) { return window.confirm(msg); }
 function showKey(key) {
-  var url = ENDPOINT_LABEL;
-  modal('Your Arctic application key', '<p>Copy this key now. Arctic stores only a hash, so it cannot show the key again.</p><div class="keybox" id="kb">' + esc(key) + '</div><div class="row" style="margin:10px 0 14px"><button class="btn sm" id="cp">Copy key</button>' + copyEndpointBtn() + '</div>' +
-    '<label class="lbl">Try it (replace ' + ENDPOINT_LABEL + ' with your endpoint URL)</label><pre class="code">curl -L -X POST \'' + esc(url) + '\' \\\n  -H \'Content-Type: text/plain\' \\\n  -d \'{"apiKey":"' + esc(key) + '","prompt":"What needs executive approval?","workload":"document"}\'</pre>', '<button class="btn primary" data-close>Done</button>');
+  var base = publicApi();
+  var tryIt = base
+    ? '<label class="lbl">Try it</label><pre class="code">curl ' + esc(base) + '/v1/chat/completions \\\n  -H \'Authorization: Bearer ' + esc(key) + '\' \\\n  -H \'Content-Type: application/json\' \\\n  -d \'{"model":"arctic","messages":[{"role":"user","content":"What needs executive approval?"}]}\'</pre><p class="tiny">Any OpenAI SDK works: set the base URL to <span class="mono">' + esc(base) + '/v1</span> and use this key.</p>'
+    : '<label class="lbl">Try it (replace ' + ENDPOINT_LABEL + ' with your endpoint URL)</label><pre class="code">curl -L -X POST \'' + ENDPOINT_LABEL + '\' \\\n  -H \'Content-Type: text/plain\' \\\n  -d \'{"apiKey":"' + esc(key) + '","prompt":"What needs executive approval?","workload":"document"}\'</pre>';
+  modal('Your Arctic application key', '<p>Copy this key now. Arctic stores only a hash, so it cannot show the key again.</p><div class="keybox" id="kb">' + esc(key) + '</div><div class="row" style="margin:10px 0 14px"><button class="btn sm" id="cp">Copy key</button>' + copyEndpointBtn() + '</div>' + tryIt, '<button class="btn primary" data-close>Done</button>');
   $('#cp').onclick = function () { try { navigator.clipboard.writeText(key); toast('Key copied'); } catch (e) { toast('Select the key and copy it', true); } };
 }
 function appForm(a) {
@@ -957,16 +1059,22 @@ VIEWS.adoption = { title: '30/60/90 & KPIs', render: function (el) {
 
 /* ---- Developers ---- */
 VIEWS.developers = { title: 'Developer API', render: function (el) {
-  var url = ENDPOINT_LABEL;
-  var body = '{\n  "apiKey": "arc_…",\n  "messages": [{"role": "user", "content": "Which contract terms need executive approval?"}],\n  "workload": "document",          // document | reasoning | classification | knowledge | code | summarization\n  "classification": "confidential", // optional; Arctic raises it if content requires\n  "risk": "read",                   // read | low | high (high is held for approval)\n  "rag": true,                      // identity-aware retrieval with citations\n  "max_tokens": 800\n}';
-  el.innerHTML = head('Developer API', 'Call Arctic instead of a model provider', 'One endpoint for every model. Applications send an Arctic application key; Arctic applies identity, classification, policy, retrieval, routing, validation and audit, and returns the governed result.', '<a class="btn primary" href="#/apps">Get an application key</a>') +
-    '<div class="split"><div><div class="card"><div class="row between"><h3>Endpoint</h3>' + copyEndpointBtn() + '</div><pre class="code">POST ' + ENDPOINT_LABEL + '\nContent-Type: text/plain   (avoids a CORS preflight; body is JSON)</pre><p class="small">' + (isGuest() ? 'Your organization\'s endpoint URL is available to signed-in members.' : 'Use <b>Copy endpoint URL</b> and put it in your application\'s configuration as ' + ENDPOINT_LABEL + '.') + ' Follow redirects (curl -L, fetch default). Send the application key in the body as <span class="mono">apiKey</span>.</p></div>' +
-    '<div class="card" style="margin-top:12px"><h3>Request body</h3><pre class="code">' + esc(body) + '</pre></div>' +
-    '<div class="card" style="margin-top:12px"><h3>Response</h3><pre class="code">' + esc('{\n  "ok": true,\n  "data": {\n    "id": "ARC-7F3A2C-4471",\n    "object": "arctic.response",\n    "status": "completed",          // completed | held | blocked | failed\n    "decision": "ALLOW",            // ALLOW | REDACT | REROUTE | REQUIRE_APPROVAL | ESCALATE | DENY\n    "classification": "confidential",\n    "model": {"name": "Claude Sonnet 5.5", "provider": "anthropic", "deployment": "cloud"},\n    "output": "…answer with [1] citations…",\n    "citations": [{"n": 1, "title": "Master Services Agreement", "source": "Legal Contracts"}],\n    "usage": {"input_tokens": 1320, "output_tokens": 410, "cost_usd": 0.0101, "latency_ms": 1380, "cached": false},\n    "policy": {"set": "ARCTIC-ENTERPRISE", "hits": [], "approval_id": null}\n  }\n}') + '</pre></div></div>' +
-    '<div><div class="card"><h3>curl</h3><pre class="code">curl -L -X POST \'' + esc(url) + '\' \\\n  -H \'Content-Type: text/plain\' \\\n  -d \'{"apiKey":"arc_…","prompt":"Summarize the termination clause","workload":"document"}\'</pre>' +
-    '<h3>JavaScript</h3><pre class="code">' + esc('const r = await fetch(ARCTIC_URL, {\n  method: "POST",\n  headers: {"Content-Type": "text/plain"},\n  body: JSON.stringify({ apiKey, prompt, workload: "knowledge" })\n});\nconst { ok, data, error } = await r.json();\nif (!ok) throw new Error(error);\nif (data.status === "held") notify("Waiting for approval", data.policy.approval_id);\nelse render(data.output, data.citations);') + '</pre>' +
-    '<h3>Python</h3><pre class="code">' + esc('import requests, json\nr = requests.post(ARCTIC_URL, data=json.dumps({\n    "apiKey": API_KEY, "prompt": "Classify this claim", "workload": "classification"\n}), headers={"Content-Type": "text/plain"}, allow_redirects=True)\nresp = r.json()\nprint(resp["data"]["output"], resp["data"]["usage"]["cost_usd"])') + '</pre></div>' +
-    '<div class="card" style="margin-top:12px"><h3>Behavior to handle</h3><ul class="small muted" style="padding-left:18px;margin:0"><li><b>held</b>: a reviewer must approve; the request then runs and appears in Traffic.</li><li><b>blocked</b>: a DENY or ESCALATE policy matched; <span class="mono">message</span> says which.</li><li>Budgets: when an app exceeds its monthly budget, Arctic forces the lowest-cost eligible route.</li><li>Errors: <span class="mono">{"ok":false,"code":"auth|forbidden|error","error":"…"}</span></li></ul></div></div></div>';
+  var base = publicApi();
+  var B = base || 'https://api.arctic.intellisoft-tech.com';
+  var pre = function (s) { return '<pre class="code">' + esc(s) + '</pre>'; };
+  el.innerHTML = head('Developer API', 'Call Arctic instead of a model provider', 'One endpoint for every model. Arctic applies identity, classification, policy, retrieval, routing, validation and audit, then returns the governed answer. It speaks the OpenAI Chat Completions format, so existing SDKs and tools switch by changing the base URL and key.', '<a class="btn primary" href="#/apps">Get an application key</a>') +
+    (base ? '' : '<div class="banner info">The branded API address is not deployed yet. Until it is, use the native endpoint below with ' + ENDPOINT_LABEL + '. ' + copyEndpointBtn() + '</div>') +
+    '<div class="split"><div>' +
+    '<div class="card"><h3>OpenAI-compatible</h3><div class="kv" style="margin-bottom:10px"><span>Base URL</span><b class="mono">' + esc(B) + '/v1</b><span>Auth</span><b class="mono">Authorization: Bearer arc_…</b><span>Endpoints</span><b class="mono">POST /chat/completions · GET /models</b></div>' +
+    '<h4>model values</h4><table class="tbl"><tbody>' + [['arctic', 'Policy routing with the application\'s default objective'], ['arctic-quality / -speed / -cost / -private', 'Policy routing with that objective'], ['a registry model ID (e.g. claude-sonnet-5-5)', 'Pin a model; still refused if policy forbids it for the data']].map(function (r) { return '<tr><td class="mono tiny">' + esc(r[0]) + '</td><td class="small">' + esc(r[1]) + '</td></tr>'; }).join('') + '</tbody></table>' +
+    '<h4 style="margin-top:12px">Arctic options (optional extra field)</h4>' + pre('"arctic": {\n  "workload": "document",          // document | reasoning | classification | knowledge | code | summarization\n  "classification": "confidential", // Arctic raises it if the content requires\n  "risk": "read",                   // read | low | high (high waits for approval)\n  "rag": true                       // governed retrieval with citations\n}') +
+    '<p class="small">Responses are standard <span class="mono">chat.completion</span> objects plus an <span class="mono">arctic</span> block (request ID, decision, citations, cost, policy hits). A request that policy blocks or holds returns 200 with <span class="mono">finish_reason: "content_filter"</span> and the reason as the message. <span class="mono">stream: true</span> is supported.</p></div>' +
+    '<div class="card" style="margin-top:12px"><h3>Native endpoint</h3>' + pre('POST ' + (base ? B + '/v1/arctic/chat\nAuthorization: Bearer arc_…' : ENDPOINT_LABEL + '\nbody: {"apiKey": "arc_…", …}') + '\n\n{"prompt": "Which terms need executive approval?", "workload": "document", "rag": true}') +
+    '<p class="small">Returns <span class="mono">arctic.response</span> with output, citations, usage (tokens, cost, latency, cache) and policy detail.</p></div></div>' +
+    '<div><div class="card"><h3>Python (OpenAI SDK)</h3>' + pre('from openai import OpenAI\nclient = OpenAI(base_url="' + B + '/v1", api_key="arc_…")\nr = client.chat.completions.create(\n    model="arctic",\n    messages=[{"role": "user", "content": "Summarize the termination clause"}],\n    extra_body={"arctic": {"workload": "document"}},\n)\nprint(r.choices[0].message.content)') +
+    '<h3>JavaScript (OpenAI SDK)</h3>' + pre('import OpenAI from "openai";\nconst client = new OpenAI({ baseURL: "' + B + '/v1", apiKey: process.env.ARCTIC_KEY });\nconst r = await client.chat.completions.create({\n  model: "arctic-cost",\n  messages: [{ role: "user", content: "Classify this claim" }],\n});\nconsole.log(r.choices[0].message.content, r.arctic?.cost_usd);') +
+    '<h3>curl</h3>' + pre('curl ' + B + '/v1/chat/completions \\\n  -H "Authorization: Bearer $ARCTIC_KEY" \\\n  -H "Content-Type: application/json" \\\n  -d \'{"model":"arctic","messages":[{"role":"user","content":"What needs approval?"}]}\'') + '</div>' +
+    '<div class="card" style="margin-top:12px"><h3>Status codes</h3><table class="tbl"><tbody>' + [['200', 'Answer, or content_filter when policy blocked or held it'], ['400', 'Bad request or unknown model'], ['401', 'Missing or invalid application key'], ['403', 'Forbidden by role'], ['429', 'Rate limit for this key (Retry-After header)'], ['502 / 504', 'Backend error or timeout']].map(function (r) { return '<tr><td class="mono">' + r[0] + '</td><td class="small">' + r[1] + '</td></tr>'; }).join('') + '</tbody></table></div></div></div>';
 } };
 
 /* ---- Settings ---- */
@@ -981,16 +1089,20 @@ VIEWS.settings = { title: 'Settings', render: function (el) {
       '<div class="field"><label class="lbl" for="oR">Request retention (days)</label><input type="number" id="oR" value="' + esc(s.retentionDays || 365) + '"' + dis + '></div></div>' +
       '<label class="chk' + (s.piiScan !== false ? ' on' : '') + '"><input type="checkbox" id="oP"' + (s.piiScan !== false ? ' checked' : '') + dis + '>PII / secret scanning</label><label class="chk' + (s.requireCitations !== false ? ' on' : '') + '"><input type="checkbox" id="oC"' + (s.requireCitations !== false ? ' checked' : '') + dis + '>Require citations on grounded answers</label><label class="chk' + (s.separationOfDuties !== false ? ' on' : '') + '"><input type="checkbox" id="oS"' + (s.separationOfDuties !== false ? ' checked' : '') + dis + '>Separation of duties for approvals</label>' +
       (edit ? '<div style="margin-top:10px"><button class="btn primary" id="oSave">Save organization settings</button></div>' : '') + '<p class="tiny" style="margin-top:10px">In live mode, a model whose provider has no credentials still answers with the simulator and the response says so.</p></div>' +
-      '<div class="card"><h3>Model providers</h3><p class="small">Keys are stored server-side in Script Properties per organization and are never sent to the browser.</p>' + Object.keys(d.providerInfo).filter(function (k) { return k !== 'simulator'; }).map(function (k) {
+      '<div class="card"><h3>Model providers</h3><p class="small">Keys are stored on the Arctic server per organization and are never sent to the browser.</p>' + Object.keys(d.providerInfo).filter(function (k) { return k !== 'simulator'; }).map(function (k) {
         var st = d.providers[k] || {};
         return '<div style="padding:10px 0;border-top:1px solid var(--line2)"><div class="row between"><b style="color:var(--ink)">' + esc(d.providerInfo[k].label) + '</b>' + (st.configured ? chip('connected ' + (st.hint || ''), 'ok') : chip('not connected', 'warn')) + '</div>' +
           (edit ? '<div class="grid g2" style="margin-top:6px">' + d.providerInfo[k].fields.map(function (f) { return '<input type="' + (f === 'apiKey' ? 'password' : 'text') + '" data-pv="' + k + '" data-f="' + f + '" placeholder="' + { apiKey: 'API key', endpoint: 'https://your-resource.openai.azure.com', deployment: 'Deployment name', apiVersion: 'API version (2024-10-21)', baseUrl: 'https://vllm.internal/v1' }[f] + '">'; }).join('') + '</div><div class="row" style="margin-top:6px"><button class="btn sm" data-ps="' + k + '">Save</button>' + (st.configured ? '<button class="btn sm" data-pt="' + k + '">Test</button>' + (k !== 'azure' ? '<button class="btn sm" data-pm="' + k + '">Find models</button>' : '') + '<button class="btn sm danger" data-pc="' + k + '">Remove</button>' : '') + '</div>' : '') + '</div>';
       }).join('') + '</div></div>' +
       '<div class="split" style="margin-top:16px"><div class="card"><div class="row between"><h3>People</h3>' + (can('manageUsers') && !isGuest() ? '<button class="btn sm primary" id="inv">Invite person</button>' : '') + '</div>' +
-      '<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Name</th><th>Email</th><th>Role</th><th>Department</th><th>Last sign-in</th><th>Status</th><th></th></tr></thead><tbody>' + users.map(function (u) { return '<tr><td>' + esc(u.name) + '</td><td>' + esc(u.email) + '</td><td>' + esc((S.boot.roles.filter(function (r) { return r.id === u.role; })[0] || {}).label || u.role) + '</td><td>' + esc(u.department) + '</td><td>' + when(u.lastLogin) + '</td><td>' + chip(u.status) + '</td><td>' + (can('manageUsers') && !isGuest() ? '<button class="btn sm" data-u="' + u.id + '">Edit</button>' : '') + '</td></tr>'; }).join('') + '</tbody></table></div>' +
+      '<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Name</th><th>Email</th><th>Role</th><th>Department</th><th>Sign-in</th><th>Last sign-in</th><th>Status</th><th></th></tr></thead><tbody>' + users.map(function (u) { return '<tr><td>' + esc(u.name) + '</td><td>' + esc(u.email) + '</td><td>' + esc((S.boot.roles.filter(function (r) { return r.id === u.role; })[0] || {}).label || u.role) + '</td><td>' + esc(u.department) + '</td><td>' + (u.sso ? chip('SSO', 'APPROVED') : (u.mfa ? chip('password + MFA', 'ok') : chip('password', 'warn'))) + '</td><td>' + when(u.lastLogin) + '</td><td>' + chip(u.status) + '</td><td>' + (can('manageUsers') && !isGuest() ? '<button class="btn sm" data-u="' + u.id + '">Edit</button>' : '') + '</td></tr>'; }).join('') + '</tbody></table></div>' +
       '<p class="tiny" style="margin-top:8px">Roles: Org Admin (everything) · AI Engineer (apps, models, knowledge, agents) · Security / Risk (policies, approvals, audit) · Finance / FinOps (budgets, spend) · Member (run requests and agents).</p></div>' +
       '<div class="card"><h3>Your account</h3><p class="small">' + esc(S.session.user.email) + ' · ' + esc(S.session.roleLabel) + '</p>' + (isGuest() ? '<p class="small">The demo account has no password.</p>' : '<div class="field"><label class="lbl" for="pc">Current password</label><input type="password" id="pc" autocomplete="current-password"></div><div class="field"><label class="lbl" for="pn">New password</label><input type="password" id="pn" autocomplete="new-password"></div><button class="btn" id="pSave">Change password</button>') +
+      (isGuest() ? '' : '<h4 style="margin-top:16px">Two-step verification</h4>' + (S.session.sso ? '<p class="small">You sign in with single sign-on; your identity provider handles the second step.</p>' : (S.session.mfa.enabled ? '<p class="small">' + chip('on', 'ok') + ' Your password sign-in asks for an authenticator code.</p><div class="row"><input type="text" id="mfOff" placeholder="Current code or recovery code" style="max-width:240px"><button class="btn sm danger" id="mfDisable">Turn off</button></div>' : '<p class="small">' + chip('off', 'warn') + ' Add an authenticator app for a second step at sign-in.</p><button class="btn sm primary" id="mfOn">Set up</button>'))) +
       '<h4 style="margin-top:16px">Service</h4><div class="kv"><span>Version</span><b>' + esc(S.session.version) + '</b><span>Status</span><b>' + chip('connected', 'ok') + '</b><span>Organization ID</span><b class="mono tiny">' + esc(d.org.id) + '</b></div></div></div>';
+    if (!isGuest() && can('viewAll')) { var ssoBox = document.createElement('div'); ssoBox.className = 'card'; ssoBox.style.marginTop = '16px'; ssoBox.id = 'ssoCard'; el.appendChild(ssoBox); ssoCard(ssoBox, d.canEdit); }
+    if ($('#mfOn')) $('#mfOn').onclick = function () { modal('Set up two-step verification', '<div id="mfBox"></div>', null, true); mfaEnroll($('#mfBox'), function () { closeModal(); loadShell().then(function () { go('settings'); }); }); };
+    if ($('#mfDisable')) $('#mfDisable').onclick = function (ev) { act(ev.target, call('auth.mfaDisable', { code: val('mfOff') }), 'Two-step verification turned off').then(function () { loadShell().then(function () { go('settings'); }); }).catch(function () {}); };
     if ($('#oSave')) $('#oSave').onclick = function (ev) { act(ev.target, call('org.saveSettings', { name: val('oN'), industry: val('oI'), settings: { aiMode: val('oM'), cacheTtl: +val('oT'), retentionDays: +val('oR'), piiScan: $('#oP').checked, requireCitations: $('#oC').checked, separationOfDuties: $('#oS').checked } }), 'Settings saved').then(function () { loadShell().then(function () { go('settings'); }); }).catch(function () {}); };
     $$('[data-ps]', el).forEach(function (b) { b.onclick = function () { var k = b.dataset.ps, p = { provider: k }; $$('[data-pv="' + k + '"]', el).forEach(function (i) { p[i.dataset.f] = i.value; }); act(b, call('providers.save', p), 'Credentials saved').then(function () { go('settings'); }).catch(function () {}); }; });
     $$('[data-pc]', el).forEach(function (b) { b.onclick = function () { if (!confirmBox('Remove these credentials?')) return; act(b, call('providers.save', { provider: b.dataset.pc, clear: true }), 'Removed').then(function () { go('settings'); }).catch(function () {}); }; });
@@ -998,14 +1110,43 @@ VIEWS.settings = { title: 'Settings', render: function (el) {
     $$('[data-pm]', el).forEach(function (b) { b.onclick = function () { act(b, call('providers.models', { provider: b.dataset.pm })).then(function (r) { modelPicker(r, d.providerInfo[b.dataset.pm].label); }).catch(function () {}); }; });
     if ($('#pSave')) $('#pSave').onclick = function (ev) { act(ev.target, call('auth.changePassword', { current: val('pc'), password: val('pn') }), 'Password changed').catch(function () {}); };
     var userForm = function (u) {
-      modal(u.id ? 'Edit ' + u.name : 'Invite a person', '<div class="grid g2">' + (u.id ? '' : '<div class="field"><label class="lbl" for="uE">Email</label><input type="email" id="uE"></div>') + '<div class="field"><label class="lbl" for="uN">Name</label><input type="text" id="uN" value="' + esc(u.name || '') + '"></div><div class="field"><label class="lbl" for="uR">Role</label><select id="uR">' + opt(S.boot.roles, u.role || 'member') + '</select></div><div class="field"><label class="lbl" for="uD">Department</label><input type="text" id="uD" value="' + esc(u.department || '') + '"></div>' + (u.id ? '<div class="field"><label class="lbl" for="uS">Status</label><select id="uS">' + opt(['active', 'disabled'], u.status) + '</select></div>' : '') + '</div>' + (u.id ? '' : '<p class="tiny">Arctic emails a temporary password. It is also shown once here in case email is blocked.</p>'),
+      modal(u.id ? 'Edit ' + u.name : 'Invite a person', '<div class="grid g2">' + (u.id ? '' : '<div class="field"><label class="lbl" for="uE">Email</label><input type="email" id="uE"></div>') + '<div class="field"><label class="lbl" for="uN">Name</label><input type="text" id="uN" value="' + esc(u.name || '') + '"></div><div class="field"><label class="lbl" for="uR">Role</label><select id="uR">' + opt(S.boot.roles, u.role || 'member') + '</select></div><div class="field"><label class="lbl" for="uD">Department</label><input type="text" id="uD" value="' + esc(u.department || '') + '"></div>' + (u.id ? '<div class="field"><label class="lbl" for="uS">Status</label><select id="uS">' + opt(['active', 'disabled'], u.status) + '</select></div>' : '') + '</div>' + (u.id && u.mfa ? '<p class="small">Two-step verification is on. <button class="btn sm danger" id="uMfa">Reset MFA</button> (signs them out; they set it up again)</p>' : '') + (u.id ? '' : '<p class="tiny">Arctic emails a temporary password. It is also shown once here in case email is blocked.</p>'),
         '<button class="btn" data-close>Cancel</button><button class="btn primary" id="uSave">' + (u.id ? 'Save' : 'Invite') + '</button>');
+      if ($('#uMfa')) $('#uMfa').onclick = function (ev) { if (!confirmBox('Reset two-step verification for ' + u.email + '?')) return; act(ev.target, call('users.resetMfa', { id: u.id }), 'MFA reset').then(function () { closeModal(); go('settings'); }).catch(function () {}); };
       $('#uSave').onclick = function (ev) { act(ev.target, call('users.save', { id: u.id, email: val('uE'), name: val('uN'), role: val('uR'), department: val('uD'), status: u.id ? val('uS') : 'active' })).then(function (r) { if (r.tempPassword) { $('#overlay .mb').innerHTML = '<p>Invitation sent. Temporary password (shown once):</p><div class="keybox">' + esc(r.tempPassword) + '</div>'; $('#overlay .mf').innerHTML = '<button class="btn primary" data-close>Done</button>'; $('#overlay [data-close]').onclick = function () { closeModal(); go('settings'); }; } else { closeModal(); toast('Saved'); go('settings'); } }).catch(function () {}); };
     };
     if ($('#inv')) $('#inv').onclick = function () { userForm({}); };
     $$('[data-u]', el).forEach(function (b) { b.onclick = function () { userForm(users.filter(function (u) { return u.id === b.dataset.u; })[0]); }; });
   });
 } };
+
+function ssoCard(box, canEdit) {
+  box.innerHTML = '<div class="loading"><span class="spin"></span></div>';
+  call('sso.get').then(function (s) {
+    if (!document.body.contains(box)) return;   // page changed while loading
+    var dis = canEdit ? '' : ' disabled';
+    var gr = (s.groupRoles || []).map(function (g) { return g.group + ' = ' + g.role; }).join('\n');
+    box.innerHTML = '<h3>Single sign-on & sign-in policy</h3><p class="small">People with a claimed email domain can sign in through Google or Microsoft Entra ID. New people are created on first sign-in (JIT) with the default role, or the role mapped from their Entra groups.</p>' +
+      '<div class="grid g2"><div class="field"><label class="lbl" for="ssD">Email domains (one per line)</label><textarea id="ssD" rows="2"' + dis + ' placeholder="' + esc((s.adminDomains || [])[0] || 'yourcompany.com') + '">' + esc(s.domains.join('\n')) + '</textarea><p class="tiny">A domain can be claimed when an admin of this organization has an email address there: ' + esc((s.adminDomains || []).join(', ') || 'none') + '.</p></div>' +
+      '<div><label class="chk' + (s.google ? ' on' : '') + '"><input type="checkbox" id="ssG"' + (s.google ? ' checked' : '') + (s.googleConfigured ? '' : ' disabled') + dis + '>Google sign-in' + (s.googleConfigured ? '' : ' (platform owner must add a Google client ID)') + '</label><br>' +
+      '<label class="chk' + (s.jit ? ' on' : '') + '"><input type="checkbox" id="ssJ"' + (s.jit ? ' checked' : '') + dis + '>Create accounts on first sign-in (JIT)</label><br>' +
+      '<label class="chk' + (s.enforce ? ' on' : '') + '"><input type="checkbox" id="ssE"' + (s.enforce ? ' checked' : '') + dis + '>Require SSO for these domains (admins keep password sign-in for emergencies)</label><br>' +
+      '<label class="chk' + (s.requireMfa ? ' on' : '') + '"><input type="checkbox" id="ssM"' + (s.requireMfa ? ' checked' : '') + dis + '>Require two-step verification for password sign-in</label>' +
+      '<div class="field" style="margin-top:8px"><label class="lbl" for="ssR">Default role for new people</label><select id="ssR"' + dis + '>' + opt(S.boot.roles.filter(function (r) { return r.id !== 'admin'; }), s.defaultRole) + '</select></div></div></div>' +
+      '<h4>Microsoft Entra ID</h4><label class="chk' + (s.microsoft.enabled ? ' on' : '') + '"><input type="checkbox" id="ssMs"' + (s.microsoft.enabled ? ' checked' : '') + dis + '>Enable Microsoft sign-in</label>' +
+      '<div class="grid g3" style="margin-top:6px"><div class="field"><label class="lbl" for="ssT">Directory (tenant) ID</label><input type="text" id="ssT" value="' + esc(s.microsoft.tenantId) + '"' + dis + '></div><div class="field"><label class="lbl" for="ssC">Application (client) ID</label><input type="text" id="ssC" value="' + esc(s.microsoft.clientId) + '"' + dis + '></div><div class="field"><label class="lbl" for="ssS">Client secret</label><input type="password" id="ssS" placeholder="' + (s.microsoft.hasSecret ? 'saved — leave blank to keep' : 'paste the secret value') + '"' + dis + '></div></div>' +
+      '<p class="tiny">In Entra admin center › App registrations: platform <b>Web</b>, redirect URI <span class="mono">' + esc(s.redirectUri) + '</span>, ID tokens on. For group roles, add the <b>groups</b> claim (Token configuration).</p>' +
+      '<div class="field"><label class="lbl" for="ssGr">Group → role mappings (group object ID = role, one per line)</label><textarea id="ssGr" rows="3" class="mono"' + dis + ' placeholder="2f1c…-…-… = engineer">' + esc(gr) + '</textarea><p class="tiny">Roles: engineer, risk, finops, member. The highest mapped role wins; admins are never changed by mapping.</p></div>' +
+      (canEdit ? '<button class="btn primary" id="ssSave">Save sign-in settings</button>' : '');
+    if (!canEdit || !$('#ssSave', box)) return;
+    $('#ssSave', box).onclick = function (ev) {
+      var lines = function (id) { return val(id).split(/\n|,/).map(function (x) { return x.trim(); }).filter(String); };
+      var groups = lines('ssGr').map(function (l) { var m = l.split('='); return { group: (m[0] || '').trim(), role: (m[1] || '').trim().toLowerCase() }; });
+      act(ev.target, call('sso.save', { domains: lines('ssD'), google: $('#ssG').checked, jit: $('#ssJ').checked, enforce: $('#ssE').checked, requireMfa: $('#ssM').checked, defaultRole: val('ssR'), groupRoles: groups,
+        microsoft: { enabled: $('#ssMs').checked, tenantId: val('ssT').trim(), clientId: val('ssC').trim(), clientSecret: val('ssS') } }), 'Sign-in settings saved').then(function () { ssoCard(box, canEdit); }).catch(function () {});
+    };
+  }, function (e) { box.innerHTML = '<div class="banner">' + esc(e.message) + '</div>'; });
+}
 
 function modelPicker(r, label) {
   var regOpts = r.registry.map(function (m) { return { id: m.id, label: 'Replace ' + m.name + ' (' + m.modelId + ')' }; });
@@ -1026,16 +1167,39 @@ function modelPicker(r, label) {
   });
 }
 
+function storageCard(st) {
+  var last = st.last;
+  return '<div class="card" style="margin-bottom:14px"><h3>Storage</h3><p class="small">Requests and audit entries older than the hot window move nightly to monthly archive spreadsheets (and BigQuery, if set). Dashboards and FinOps keep their history through daily rollups; the audit chain keeps verifying from a checkpoint.</p>' +
+    '<div class="grid g4" style="margin-bottom:12px">' + tile('Hot requests', num(st.requestsHot), 'last ' + st.hotDays + ' days') + tile('Hot audit entries', num(st.auditHot), '') + tile('Rollup rows', num(st.rollups), 'daily summaries') + tile('Last run', last ? when(last.at) : 'never', last ? last.requests + ' requests · ' + last.audit + ' audit moved' + (last.bigqueryError ? ' · BigQuery error' : '') : '') + '</div>' +
+    '<div class="grid g3"><div class="field"><label class="lbl" for="stH">Hot window (days, 32–400)</label><input type="number" id="stH" value="' + st.hotDays + '"></div><div class="field"><label class="lbl" for="stB">BigQuery dataset (optional)</label><input type="text" id="stB" value="' + esc(st.bigQueryDataset) + '" placeholder="project-id.arctic_logs"></div><div class="field"><label class="lbl">&nbsp;</label><div class="row"><button class="btn" id="stSave">Save</button><button class="btn primary" id="stRun">Archive now</button></div></div></div>' +
+    (last && last.bigqueryError ? '<div class="banner">BigQuery: ' + esc(last.bigqueryError) + '</div>' : '') +
+    (st.archives.length ? '<p class="tiny">Archives: ' + st.archives.map(function (a) { return '<a target="_blank" rel="noopener" href="https://docs.google.com/spreadsheets/d/' + esc(a.id) + '">' + esc(a.month) + '</a>'; }).join(' · ') + '</p>' : '<p class="tiny">No archives yet.</p>') + '</div>';
+}
+function bindStorage(el) {
+  var save = function (ev, run) { act(ev.target, call('platform.runMaintenance', { hotDays: val('stH'), bigQueryDataset: val('stB'), run: run })).then(function (r) { toast(run && r.report ? 'Archived ' + r.report.requests + ' requests and ' + r.report.audit + ' audit entries' : 'Storage settings saved'); go('platform'); }).catch(function () {}); };
+  $('#stSave').onclick = function (ev) { save(ev, false); };
+  $('#stRun').onclick = function (ev) { save(ev, true); };
+}
+
 /* ---- Platform ---- */
 VIEWS.platform = { title: 'Tenants', render: function (el) {
   load(el, call('platform.overview'), function (d) {
     el.innerHTML = head('Platform owner', 'Tenants', 'Every organization on this Arctic deployment. Data spreadsheet: <a target="_blank" rel="noopener" href="https://docs.google.com/spreadsheets/d/' + esc(d.dbId) + '">open</a>.', '<button class="btn" id="rd">Reset demo workspace</button>') +
+      '<div class="card" style="margin-bottom:14px"><h3>API front door</h3><p class="small">After <span class="mono">./deploy.sh --api</span>, paste the public API address and the proxy secret it printed. With a secret set, the backend refuses calls that do not come through the proxy.</p>' +
+      '<div class="grid g3"><div class="field"><label class="lbl" for="pxU">Public API address</label><input type="url" id="pxU" value="' + esc(d.proxy.publicUrl) + '" placeholder="https://api.arctic.intellisoft-tech.com"></div><div class="field"><label class="lbl" for="pxS">Proxy secret</label><input type="password" id="pxS" placeholder="' + (d.proxy.locked ? 'set — leave blank to keep' : 'not set') + '"></div><div class="field"><label class="lbl">&nbsp;</label><div class="row"><button class="btn primary" id="pxSave">Save</button>' + (d.proxy.locked ? '<button class="btn danger" id="pxClear">Unlock</button>' : '') + '</div></div></div>' +
+      '<p class="tiny">Status: ' + (d.proxy.locked ? chip('locked to proxy', 'ok') : chip('open', 'warn')) + ' Only lock after the site at arctic.intellisoft-tech.com was rebuilt to use the proxy (deploy.sh does this).</p></div>' +
+      '<div class="card" style="margin-bottom:14px"><h3>Google sign-in</h3><p class="small">Create an OAuth client (type Web application) in Google Cloud Console › APIs & Services › Credentials, with authorized JavaScript origin <span class="mono">https://arctic.intellisoft-tech.com</span>. Organizations can then turn on Google sign-in for their domains.</p><div class="row"><input type="text" id="gcid" value="' + esc(d.googleClientId) + '" placeholder="1234-abc.apps.googleusercontent.com" style="max-width:460px"><button class="btn" id="gcSave">Save</button></div></div>' +
+      storageCard(d.storage) +
       '<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Organization</th><th>Created</th><th>Users</th><th>Requests</th><th>Spend</th><th>Last activity</th><th>Plan</th><th>Status</th></tr></thead><tbody>' + d.orgs.map(function (o) {
         return '<tr><td><b style="color:var(--ink)">' + esc(o.name) + '</b><div class="mono tiny dim">' + esc(o.id) + '</div></td><td>' + when(o.createdAt) + '</td><td>' + o.users + '</td><td>' + num(o.requests) + '</td><td>' + money(o.spend, 2) + '</td><td>' + when(o.last) + '</td>' +
           '<td><select data-plan="' + o.id + '">' + opt(['trial', 'standard', 'enterprise'], o.plan) + '</select></td><td><select data-status="' + o.id + '">' + opt(['active', 'suspended'], o.status || 'active') + '</select></td></tr>';
       }).join('') + '</tbody></table></div>';
     $$('[data-plan]', el).forEach(function (s) { s.onchange = function () { call('platform.setOrg', { id: s.dataset.plan, plan: s.value }).then(function () { toast('Plan updated'); }, fail); }; });
     $$('[data-status]', el).forEach(function (s) { s.onchange = function () { call('platform.setOrg', { id: s.dataset.status, status: s.value }).then(function () { toast('Status updated'); }, fail); }; });
+    bindStorage(el);
+    $('#gcSave').onclick = function (ev) { act(ev.target, call('platform.setGoogleClient', { clientId: val('gcid') }), 'Google client ID saved').then(function () { S.googleClientId = val('gcid'); }).catch(function () {}); };
+    $('#pxSave').onclick = function (ev) { var p = { publicUrl: val('pxU') }; if (val('pxS')) p.secret = val('pxS'); act(ev.target, call('platform.setProxy', p), 'API front door saved').then(function () { loadBootQuiet(); go('platform'); }).catch(function () {}); };
+    if ($('#pxClear')) $('#pxClear').onclick = function (ev) { if (!confirmBox('Allow direct calls to the backend again?')) return; act(ev.target, call('platform.setProxy', { secret: '' }), 'Backend unlocked').then(function () { go('platform'); }).catch(function () {}); };
     $('#rd').onclick = function (ev) { if (!confirmBox('Delete and re-create the demo workspace?')) return; act(ev.target, call('platform.resetDemo'), 'Demo workspace reset').catch(function () {}); };
   });
 } };

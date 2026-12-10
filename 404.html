@@ -221,7 +221,7 @@ input[type=range]{width:100%;accent-color:var(--ice)}
 (function () {
 'use strict';
 var API_URL = "https://script.google.com/macros/s/AKfycbxRtyCLvDVqFVdnoo2CYE4hsvWLP4o2ikBSxPK5a4kictIIP38nMIFuiJ87ETBbZTY2eg/exec";
-var VERSION = '1.0.2';
+var VERSION = '1.0.3';
 var S = { token: null, session: null, boot: null, view: 'overview' };
 
 /* ---------------- storage & transport ---------------- */
@@ -984,7 +984,7 @@ VIEWS.settings = { title: 'Settings', render: function (el) {
       '<div class="card"><h3>Model providers</h3><p class="small">Keys are stored server-side in Script Properties per organization and are never sent to the browser.</p>' + Object.keys(d.providerInfo).filter(function (k) { return k !== 'simulator'; }).map(function (k) {
         var st = d.providers[k] || {};
         return '<div style="padding:10px 0;border-top:1px solid var(--line2)"><div class="row between"><b style="color:var(--ink)">' + esc(d.providerInfo[k].label) + '</b>' + (st.configured ? chip('connected ' + (st.hint || ''), 'ok') : chip('not connected', 'warn')) + '</div>' +
-          (edit ? '<div class="grid g2" style="margin-top:6px">' + d.providerInfo[k].fields.map(function (f) { return '<input type="' + (f === 'apiKey' ? 'password' : 'text') + '" data-pv="' + k + '" data-f="' + f + '" placeholder="' + { apiKey: 'API key', endpoint: 'https://your-resource.openai.azure.com', deployment: 'Deployment name', apiVersion: 'API version (2024-10-21)', baseUrl: 'https://vllm.internal/v1' }[f] + '">'; }).join('') + '</div><div class="row" style="margin-top:6px"><button class="btn sm" data-ps="' + k + '">Save</button>' + (st.configured ? '<button class="btn sm" data-pt="' + k + '">Test</button><button class="btn sm danger" data-pc="' + k + '">Remove</button>' : '') + '</div>' : '') + '</div>';
+          (edit ? '<div class="grid g2" style="margin-top:6px">' + d.providerInfo[k].fields.map(function (f) { return '<input type="' + (f === 'apiKey' ? 'password' : 'text') + '" data-pv="' + k + '" data-f="' + f + '" placeholder="' + { apiKey: 'API key', endpoint: 'https://your-resource.openai.azure.com', deployment: 'Deployment name', apiVersion: 'API version (2024-10-21)', baseUrl: 'https://vllm.internal/v1' }[f] + '">'; }).join('') + '</div><div class="row" style="margin-top:6px"><button class="btn sm" data-ps="' + k + '">Save</button>' + (st.configured ? '<button class="btn sm" data-pt="' + k + '">Test</button>' + (k !== 'azure' ? '<button class="btn sm" data-pm="' + k + '">Find models</button>' : '') + '<button class="btn sm danger" data-pc="' + k + '">Remove</button>' : '') + '</div>' : '') + '</div>';
       }).join('') + '</div></div>' +
       '<div class="split" style="margin-top:16px"><div class="card"><div class="row between"><h3>People</h3>' + (can('manageUsers') && !isGuest() ? '<button class="btn sm primary" id="inv">Invite person</button>' : '') + '</div>' +
       '<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Name</th><th>Email</th><th>Role</th><th>Department</th><th>Last sign-in</th><th>Status</th><th></th></tr></thead><tbody>' + users.map(function (u) { return '<tr><td>' + esc(u.name) + '</td><td>' + esc(u.email) + '</td><td>' + esc((S.boot.roles.filter(function (r) { return r.id === u.role; })[0] || {}).label || u.role) + '</td><td>' + esc(u.department) + '</td><td>' + when(u.lastLogin) + '</td><td>' + chip(u.status) + '</td><td>' + (can('manageUsers') && !isGuest() ? '<button class="btn sm" data-u="' + u.id + '">Edit</button>' : '') + '</td></tr>'; }).join('') + '</tbody></table></div>' +
@@ -995,6 +995,7 @@ VIEWS.settings = { title: 'Settings', render: function (el) {
     $$('[data-ps]', el).forEach(function (b) { b.onclick = function () { var k = b.dataset.ps, p = { provider: k }; $$('[data-pv="' + k + '"]', el).forEach(function (i) { p[i.dataset.f] = i.value; }); act(b, call('providers.save', p), 'Credentials saved').then(function () { go('settings'); }).catch(function () {}); }; });
     $$('[data-pc]', el).forEach(function (b) { b.onclick = function () { if (!confirmBox('Remove these credentials?')) return; act(b, call('providers.save', { provider: b.dataset.pc, clear: true }), 'Removed').then(function () { go('settings'); }).catch(function () {}); }; });
     $$('[data-pt]', el).forEach(function (b) { b.onclick = function () { act(b, call('providers.test', { provider: b.dataset.pt })).then(function (r) { toast(r.model + ' replied "' + String(r.reply).slice(0, 40) + '" in ' + r.ms + 'ms'); }).catch(function () {}); }; });
+    $$('[data-pm]', el).forEach(function (b) { b.onclick = function () { act(b, call('providers.models', { provider: b.dataset.pm })).then(function (r) { modelPicker(r, d.providerInfo[b.dataset.pm].label); }).catch(function () {}); }; });
     if ($('#pSave')) $('#pSave').onclick = function (ev) { act(ev.target, call('auth.changePassword', { current: val('pc'), password: val('pn') }), 'Password changed').catch(function () {}); };
     var userForm = function (u) {
       modal(u.id ? 'Edit ' + u.name : 'Invite a person', '<div class="grid g2">' + (u.id ? '' : '<div class="field"><label class="lbl" for="uE">Email</label><input type="email" id="uE"></div>') + '<div class="field"><label class="lbl" for="uN">Name</label><input type="text" id="uN" value="' + esc(u.name || '') + '"></div><div class="field"><label class="lbl" for="uR">Role</label><select id="uR">' + opt(S.boot.roles, u.role || 'member') + '</select></div><div class="field"><label class="lbl" for="uD">Department</label><input type="text" id="uD" value="' + esc(u.department || '') + '"></div>' + (u.id ? '<div class="field"><label class="lbl" for="uS">Status</label><select id="uS">' + opt(['active', 'disabled'], u.status) + '</select></div>' : '') + '</div>' + (u.id ? '' : '<p class="tiny">Arctic emails a temporary password. It is also shown once here in case email is blocked.</p>'),
@@ -1005,6 +1006,25 @@ VIEWS.settings = { title: 'Settings', render: function (el) {
     $$('[data-u]', el).forEach(function (b) { b.onclick = function () { userForm(users.filter(function (u) { return u.id === b.dataset.u; })[0]); }; });
   });
 } };
+
+function modelPicker(r, label) {
+  var regOpts = r.registry.map(function (m) { return { id: m.id, label: 'Replace ' + m.name + ' (' + m.modelId + ')' }; });
+  var rows = r.models.map(function (m, i) {
+    return '<tr><td><b style="color:var(--ink)">' + esc(m.name) + '</b><div class="mono tiny dim">' + esc(m.id) + '</div></td><td>' + (m.inRegistry ? chip('in registry: ' + m.inRegistry, 'ok') : '') + '</td>' +
+      '<td class="row" style="flex-wrap:nowrap"><button class="btn sm" data-mt="' + i + '">Test</button><select data-ms="' + i + '" style="min-width:220px"><option value="">Add as a new model</option>' + opt(regOpts, '') + '</select><button class="btn sm primary" data-ma="' + i + '">Apply</button></td></tr>';
+  }).join('');
+  modal(label + ' — models your key can use', (r.models.length ? '<p class="small">Test any model, then add it to the registry or switch an existing registry entry to it. Routing, policy and FinOps keep using the registry entry.</p><div class="tbl-wrap" style="max-height:60vh"><table class="tbl"><thead><tr><th>Model</th><th></th><th>Use it</th></tr></thead><tbody>' + rows + '</tbody></table></div>' : '<div class="empty">The provider returned no chat models for this key.</div>'),
+    '<button class="btn" data-close>Close</button>', true);
+  $$('[data-mt]').forEach(function (b) { b.onclick = function () { var m = r.models[+b.dataset.mt]; act(b, call('providers.test', { provider: r.provider, modelId: m.id })).then(function (x) { toast(m.id + ' replied "' + String(x.reply).slice(0, 30) + '" in ' + x.ms + 'ms'); }).catch(function () {}); }; });
+  $$('[data-ma]').forEach(function (b) {
+    b.onclick = function () {
+      var m = r.models[+b.dataset.ma], target = $('[data-ms="' + b.dataset.ma + '"]').value;
+      var payload = target ? { id: target, modelId: m.id, name: m.name, status: 'approved' }
+        : { provider: r.provider, name: m.name, modelId: m.id, tier: /lite|mini|haiku|small|nano/i.test(m.id) ? 'small' : (/pro|opus|argon|ultra/i.test(m.id) ? 'frontier' : 'balanced'), deployment: r.provider === 'private' ? 'private' : 'cloud', maxClass: r.provider === 'private' ? 'restricted' : 'confidential', status: 'approved', accuracy: 85, speed: 70, costScore: 60, security: r.provider === 'private' ? 95 : 55, inPer1k: 0.002, outPer1k: 0.008, latencyMs: 1200, contextK: m.context || 128, workloads: 'reasoning,document,knowledge,code,summarization,agent' };
+      act(b, call('models.save', payload), target ? 'Registry entry switched to ' + m.id : m.name + ' added to the registry — set its price in Models & Routing').then(function () { b.textContent = 'Done'; b.disabled = true; }).catch(function () {});
+    };
+  });
+}
 
 /* ---- Platform ---- */
 VIEWS.platform = { title: 'Tenants', render: function (el) {
